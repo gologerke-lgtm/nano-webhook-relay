@@ -1,0 +1,14 @@
+{
+  "name": "nano-webhook-relay",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node.js Webhook Inspector, HMAC Verifier & Replay Server",
+  "main": "src/server.js",
+  "bin": {
+    "nano-webhook": "src/server.js"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test"
+  },
+  "license": "MIT"
+}
