@@ -1,15 +1,19 @@
 # nano-webhook-relay
 
-Zero-dependency Node.js **Webhook Inspector, HMAC-SHA256 Verifier & Replay Server** with a real-time Server-Sent Events (SSE) web UI, one-click cURL command export, and persistent JSON disk history.
+Zero-dependency HMAC-SHA256 signed webhook delivery relay with exponential backoff retries and dead-letter queue (DLQ) replay.
 
 ## Features
-- **Zero Dependencies**: Built exclusively on Node.js built-in modules (`node:http`, `node:crypto`, `node:fs`).
-- **Real-Time SSE Dashboard**: Live feed of incoming `POST`/`GET`/`PUT` requests to `/hook/*` with collapsible request headers.
-- **HMAC-SHA256 Verification**: Automatically validates `X-Hub-Signature-256` and `X-Webhook-Signature` headers using timing-safe comparison.
-- **One-Click Replay & cURL Export**: Forward any captured webhook to a local target endpoint or copy a ready-to-run `curl` command.
-- **Persistent History**: Save captured events to disk with `--store` or `WEBHOOK_STORE`.
+- **HMAC-SHA256 Signatures**: Signs every payload with `x-webhook-timestamp` and `x-webhook-signature` (`sha256=...`) using timing-safe comparison helpers.
+- **Exponential Backoff Retries**: Automatically retries non-2xx responses and network timeouts up to `--max-attempts`.
+- **Dead-Letter Queue (DLQ)**: Captures exhausted deliveries at `GET /dlq` and replays them on demand via `POST /dlq/replay`.
+- **Zero Dependencies**: Built exclusively on Node.js built-in modules (`node:http`, `node:https`, `node:crypto`).
 
-## Quick Start
+## Usage
 ```bash
-node src/server.js --port 4300 --secret dev_secret_123 --store ./data/events.json
+node bin/cli.js --port 8090 --secret my-signing-secret --max-attempts 3
+```
 
+## Testing
+```bash
+npm test
+```
