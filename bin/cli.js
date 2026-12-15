@@ -1,42 +1,57 @@
 #!/usr/bin/env node
-const { parseArgs } = require("node:util");
-const { WebhookRelay } = require("../src/relay");
+const { WebhookRelay, createRelayServer } = require("../src");
 
-const { values } = parseArgs({
-  options: {
-    port: { type: "string", short: "p", default: "8090" },
-    secret: { type: "string", short: "s", default: "default-webhook-secret" },
-    "max-attempts": { type: "string", short: "m", default: "3" },
-    backoff: { type: "string", short: "b", default: "250" },
-    help: { type: "boolean", short: "h", default: false }
-  }
-});
+const args = process.argv.slice(2);
+const opts = {
+  port: 8160,
+  host: "127.0.0.1",
+  stateFile: null,
+  endpoints: []
+};
 
-if (values.help) {
-  console.log(`Usage: nano-webhook [options]
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === "--port" || arg === "-p") opts.port = Number(args[++i]);
+  else if (arg === "--host") opts.host = args[++i];
+  else if (arg === "--state-file" || arg === "-s") opts.stateFile = args[++i];
+  else if (arg === "--endpoint" || arg === "-e") {
+    // Format: url[|secret[|event1,event2]]
+    const spec = args[++i] || "";
+    const [url, secret, eventsStr] = spec.split("|");
+    if (!url) {
+      console.error(`Invalid --endpoint "${spec}". Expected url[|secret[|ev1,ev2]]`);
+      process.exit(1);
+    }
+    opts.endpoints.push({
+      url: url.trim(),
+      ...(secret ? { secret: secret.trim() } : {}),
+      ...(eventsStr ? { events: eventsStr.split(",").map((s) => s.trim()).filter(Boolean) } : {})
+    });
+  } else if (arg === "--help" || arg === "-h") {
+    console.log(`Usage: nano-webhook-relay [options]
 
 Options:
-  -p, --port <number>          HTTP control API port (default: 8090)
-  -s, --secret <string>        Default HMAC-SHA256 signing secret
-  -m, --max-attempts <count>   Max delivery attempts before DLQ (default: 3)
-  -b, --backoff <ms>           Base exponential backoff in ms (default: 250)
-  -h, --help                   Show this help message
-`);
-  process.exit(0);
+  -p, --port <num>          HTTP relay API port (default: 8160)
+      --host <addr>         Bind address (default: 127.0.0.1)
+  -s, --state-file <path>   Persist endpoints and delivery logs atomically to JSON
+  -e, --endpoint <spec>     Register target endpoint: url[|secret[|ev1,ev2]] (repeatable)`);
+    process.exit(0);
+  }
 }
 
-const relay = new WebhookRelay({
-  port: Number(values.port),
-  secret: values.secret,
-  maxAttempts: Number(values["max-attempts"]),
-  baseBackoffMs: Number(values.backoff)
+const relay = new WebhookRelay({ stateFile: opts.stateFile });
+for (const ep of opts.endpoints) {
+  relay.registerEndpoint(ep);
+}
+
+const srv = createRelayServer(relay);
+srv.listen(opts.port, opts.host).then((addr) => {
+  console.error(`nano-webhook-relay listening on http://${addr.address}:${addr.port} (${relay.endpoints.size} endpoints)`);
 });
 
-relay.start().then((addr) => {
-  console.log("nano-webhook-relay listening on http://127.0.0.1:" + addr.port);
-});
-
-process.on("SIGINT", async () => {
-  await relay.stop();
+const shutdown = async () => {
+  await srv.close();
   process.exit(0);
-});
+};
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

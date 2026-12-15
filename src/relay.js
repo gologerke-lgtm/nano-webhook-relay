@@ -1,240 +1,267 @@
-const http = require("node:http");
-const https = require("node:https");
 const crypto = require("node:crypto");
-const { URL } = require("node:url");
+const fs = require("node:fs");
+const path = require("node:path");
+const { EventEmitter } = require("node:events");
 
-function signPayload(secret, timestamp, rawBody) {
-  const base = timestamp + "." + rawBody;
-  return "sha256=" + crypto.createHmac("sha256", secret).update(base).digest("hex");
+function signPayload(secret, timestampSec, rawBody) {
+  const signedData = `${timestampSec}.${rawBody}`;
+  const sig = crypto.createHmac("sha256", String(secret)).update(signedData).digest("hex");
+  return `t=${timestampSec},v1=${sig}`;
 }
 
-function verifySignature(secret, timestamp, rawBody, signatureHeader) {
-  if (!secret || !timestamp || !signatureHeader) return false;
-  const expected = signPayload(secret, timestamp, rawBody);
-  const a = Buffer.from(expected);
-  const b = Buffer.from(String(signatureHeader));
+function verifySignature(secret, headerVal, rawBody, toleranceSec = 300) {
+  if (!headerVal || !secret) return false;
+  const parts = Object.fromEntries(
+    String(headerVal)
+      .split(",")
+      .map((kv) => kv.split("="))
+      .filter((pair) => pair.length === 2)
+  );
+  const ts = Number(parts.t);
+  const v1 = parts.v1;
+  if (!Number.isFinite(ts) || !v1) return false;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (toleranceSec > 0 && Math.abs(nowSec - ts) > toleranceSec) {
+    return false;
+  }
+
+  const expected = crypto
+    .createHmac("sha256", String(secret))
+    .update(`${ts}.${rawBody}`)
+    .digest("hex");
+
+  const a = Buffer.from(v1, "utf8");
+  const b = Buffer.from(expected, "utf8");
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
 }
 
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      try {
-        const raw = Buffer.concat(chunks).toString("utf8").trim();
-        resolve(raw ? JSON.parse(raw) : {});
-      } catch (err) {
-        reject(err);
-      }
-    });
-    req.on("error", reject);
-  });
-}
+class WebhookRelay extends EventEmitter {
+  constructor(options = {}) {
+    super();
+    this.stateFile = options.stateFile || null;
+    this.defaultMaxRetries = options.defaultMaxRetries ?? 3;
+    this.defaultBackoffMs = options.defaultBackoffMs ?? 200;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 5000;
+    this.maxDeliveries = options.maxDeliveries || 200;
 
-function sendHttpPost(targetUrl, headers, body, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const parsed = new URL(targetUrl);
-    const transport = parsed.protocol === "https:" ? https : http;
-    const req = transport.request({
-      hostname: parsed.hostname,
-      port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
-      path: parsed.pathname + parsed.search,
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "content-length": Buffer.byteLength(body),
-        ...headers
-      },
-      timeout: timeoutMs
-    }, (res) => {
-      res.resume();
-      res.on("end", () => resolve({ statusCode: res.statusCode || 0 }));
-    });
-    req.on("timeout", () => req.destroy(new Error("Delivery timeout")));
-    req.on("error", reject);
-    req.write(body);
-    req.end();
-  });
-}
-
-class WebhookRelay {
-  constructor(opts = {}) {
-    this.port = Number(opts.port ?? 8090);
-    this.secret = opts.secret || "default-webhook-secret";
-    this.maxAttempts = Number(opts.maxAttempts ?? 3);
-    this.baseBackoffMs = Number(opts.baseBackoffMs ?? 100);
-    this.timeoutMs = Number(opts.timeoutMs ?? 5000);
-    this.deliveries = new Map();
-    this.dlq = [];
+    this.endpoints = new Map(); // id -> endpointConfig
+    this.deliveries = []; // recent delivery records
     this.stats = {
-      enqueued: 0,
-      delivered: 0,
+      dispatched: 0,
+      succeeded: 0,
       failed: 0,
       retries: 0
     };
-    this.server = http.createServer((req, res) => this.#handleRequest(req, res));
+
+    if (this.stateFile && fs.existsSync(this.stateFile)) {
+      this._loadState();
+    }
   }
 
-  enqueue({ url, event = "event.default", payload = {}, secret }) {
-    if (!url) throw new Error("Target url is required");
-    const id = crypto.randomUUID();
-    const job = {
-      id,
-      url,
-      event,
-      payload,
-      secret: secret || this.secret,
-      status: "pending",
-      attempts: 0,
-      lastStatusCode: null,
-      lastError: null,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+  _saveState() {
+    if (!this.stateFile) return;
+    fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
+    const payload = {
+      updatedAt: new Date().toISOString(),
+      stats: this.stats,
+      endpoints: Array.from(this.endpoints.values()),
+      deliveries: this.deliveries.slice(0, this.maxDeliveries)
     };
-    this.deliveries.set(id, job);
-    this.stats.enqueued += 1;
-    this.#scheduleAttempt(job, 0);
-    return job;
+    const tmp = `${this.stateFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    fs.renameSync(tmp, this.stateFile);
   }
 
-  #scheduleAttempt(job, delayMs) {
-    const timer = setTimeout(() => this.#attemptDelivery(job), delayMs);
-    if (timer.unref) timer.unref();
-  }
-
-  async #attemptDelivery(job) {
-    job.attempts += 1;
-    job.status = "delivering";
-    job.updatedAt = new Date().toISOString();
-
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    const rawBody = JSON.stringify({
-      id: job.id,
-      event: job.event,
-      createdAt: job.createdAt,
-      data: job.payload
-    });
-    const signature = signPayload(job.secret, timestamp, rawBody);
-
+  _loadState() {
     try {
-      const res = await sendHttpPost(job.url, {
-        "x-webhook-id": job.id,
-        "x-webhook-event": job.event,
-        "x-webhook-timestamp": timestamp,
-        "x-webhook-signature": signature
-      }, rawBody, this.timeoutMs);
-
-      job.lastStatusCode = res.statusCode;
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        job.status = "delivered";
-        job.lastError = null;
-        job.updatedAt = new Date().toISOString();
-        this.stats.delivered += 1;
-        return;
+      const raw = JSON.parse(fs.readFileSync(this.stateFile, "utf8"));
+      if (raw.stats) this.stats = { ...this.stats, ...raw.stats };
+      if (Array.isArray(raw.endpoints)) {
+        for (const ep of raw.endpoints) {
+          this.endpoints.set(ep.id, ep);
+        }
       }
-      throw new Error("HTTP " + res.statusCode);
-    } catch (err) {
-      job.lastError = err.message;
-      job.updatedAt = new Date().toISOString();
-
-      if (job.attempts < this.maxAttempts) {
-        this.stats.retries += 1;
-        job.status = "retrying";
-        const backoff = this.baseBackoffMs * Math.pow(2, job.attempts - 1);
-        this.#scheduleAttempt(job, backoff);
-      } else {
-        job.status = "dead";
-        this.stats.failed += 1;
-        this.dlq.push({ ...job });
+      if (Array.isArray(raw.deliveries)) {
+        this.deliveries = raw.deliveries;
       }
+    } catch {
+      // Ignore invalid initial state
     }
   }
 
-  replayDlq() {
-    const items = this.dlq.splice(0, this.dlq.length);
-    for (const item of items) {
-      const job = this.deliveries.get(item.id);
-      if (job) {
-        job.attempts = 0;
-        job.status = "pending";
-        job.lastError = null;
-        this.#scheduleAttempt(job, 0);
-      }
+  registerEndpoint(spec) {
+    if (!spec || !spec.url) throw new Error("Endpoint url is required");
+    const parsedUrl = new URL(spec.url);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      throw new Error("Endpoint url must use http: or https:");
     }
-    return items.length;
+
+    const id = spec.id || crypto.randomUUID();
+    const existing = this.endpoints.get(id);
+    const events = Array.isArray(spec.events) && spec.events.length > 0 ? spec.events.map(String) : ["*"];
+    const endpoint = {
+      id,
+      url: spec.url,
+      secret: spec.secret !== undefined ? String(spec.secret) : existing?.secret || `whsec_${crypto.randomBytes(16).toString("hex")}`,
+      events,
+      enabled: spec.enabled !== undefined ? Boolean(spec.enabled) : true,
+      maxRetries: spec.maxRetries ?? this.defaultMaxRetries,
+      backoffMs: spec.backoffMs ?? this.defaultBackoffMs,
+      createdAt: existing?.createdAt || new Date().toISOString()
+    };
+
+    this.endpoints.set(id, endpoint);
+    this._saveState();
+    return endpoint;
   }
 
-  getStats() {
+  removeEndpoint(id) {
+    const removed = this.endpoints.delete(String(id));
+    if (removed) this._saveState();
+    return removed;
+  }
+
+  listEndpoints(maskSecret = true) {
+    return Array.from(this.endpoints.values()).map((ep) => ({
+      ...ep,
+      secret: maskSecret && ep.secret ? `${ep.secret.slice(0, 8)}...` : ep.secret
+    }));
+  }
+
+  _matchesEvent(endpoint, eventName) {
+    if (!endpoint.enabled) return false;
+    return endpoint.events.includes("*") || endpoint.events.includes(eventName);
+  }
+
+  async _deliverToEndpoint(endpoint, delivery) {
+    const rawBody = JSON.stringify({
+      id: delivery.id,
+      event: delivery.event,
+      createdAt: delivery.createdAt,
+      data: delivery.payload
+    });
+
+    const maxAttempts = endpoint.maxRetries + 1;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      delivery.attempts = attempt;
+      delivery.lastAttemptAt = new Date().toISOString();
+      const tsSec = Math.floor(Date.now() / 1000);
+      const signature = signPayload(endpoint.secret, tsSec, rawBody);
+
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+        const res = await fetch(endpoint.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": "nano-webhook-relay/1.0",
+            "X-Webhook-Id": delivery.id,
+            "X-Webhook-Event": delivery.event,
+            "X-Webhook-Signature": signature
+          },
+          body: rawBody,
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+
+        delivery.responseStatus = res.status;
+        if (res.ok) {
+          delivery.status = "DELIVERED";
+          delivery.error = null;
+          this.stats.succeeded += 1;
+          this._saveState();
+          this.emit("delivered", delivery);
+          return delivery;
+        }
+        throw new Error(`HTTP ${res.status}`);
+      } catch (err) {
+        delivery.error = err?.name === "AbortError" ? `Timeout after ${this.requestTimeoutMs}ms` : err.message;
+        if (attempt < maxAttempts) {
+          this.stats.retries += 1;
+          const delay = endpoint.backoffMs * Math.pow(2, attempt - 1);
+          await new Promise((r) => setTimeout(r, delay));
+        }
+      }
+    }
+
+    delivery.status = "FAILED";
+    this.stats.failed += 1;
+    this._saveState();
+    this.emit("failed", delivery);
+    return delivery;
+  }
+
+  async dispatch(eventName, payload = {}) {
+    const cleanEvent = String(eventName || "").trim();
+    if (!cleanEvent) throw new Error("Event name is required");
+
+    const targets = Array.from(this.endpoints.values()).filter((ep) => this._matchesEvent(ep, cleanEvent));
+    const records = targets.map((ep) => {
+      const delivery = {
+        id: crypto.randomUUID(),
+        endpointId: ep.id,
+        url: ep.url,
+        event: cleanEvent,
+        payload,
+        status: "PENDING",
+        attempts: 0,
+        responseStatus: null,
+        error: null,
+        createdAt: new Date().toISOString(),
+        lastAttemptAt: null
+      };
+      this.deliveries.unshift(delivery);
+      if (this.deliveries.length > this.maxDeliveries) {
+        this.deliveries.length = this.maxDeliveries;
+      }
+      this.stats.dispatched += 1;
+      return { ep, delivery };
+    });
+
+    this._saveState();
+    const results = await Promise.all(records.map(({ ep, delivery }) => this._deliverToEndpoint(ep, delivery)));
+    return results;
+  }
+
+  async replayDelivery(deliveryId) {
+    const original = this.deliveries.find((d) => d.id === deliveryId);
+    if (!original) throw new Error(`Delivery "${deliveryId}" not found`);
+    const ep = this.endpoints.get(original.endpointId);
+    if (!ep) throw new Error(`Endpoint "${original.endpointId}" no longer exists`);
+
+    const replayRecord = {
+      id: crypto.randomUUID(),
+      replayOf: original.id,
+      endpointId: ep.id,
+      url: ep.url,
+      event: original.event,
+      payload: original.payload,
+      status: "PENDING",
+      attempts: 0,
+      responseStatus: null,
+      error: null,
+      createdAt: new Date().toISOString(),
+      lastAttemptAt: null
+    };
+    this.deliveries.unshift(replayRecord);
+    if (this.deliveries.length > this.maxDeliveries) {
+      this.deliveries.length = this.maxDeliveries;
+    }
+    this.stats.dispatched += 1;
+    return this._deliverToEndpoint(ep, replayRecord);
+  }
+
+  snapshot() {
     return {
       stats: { ...this.stats },
-      dlqSize: this.dlq.length,
-      totalTracked: this.deliveries.size
+      endpointCount: this.endpoints.size,
+      endpoints: this.listEndpoints(true),
+      recentDeliveries: this.deliveries.slice(0, 20)
     };
-  }
-
-  async #handleRequest(req, res) {
-    if (req.url === "/health" && req.method === "GET") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ status: "ok", ...this.getStats() }));
-      return;
-    }
-
-    if (req.url === "/webhooks" && req.method === "POST") {
-      try {
-        const body = await readJsonBody(req);
-        const job = this.enqueue(body);
-        res.writeHead(202, { "content-type": "application/json" });
-        res.end(JSON.stringify({ id: job.id, status: job.status }));
-      } catch (err) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: err.message }));
-      }
-      return;
-    }
-
-    if (req.url && req.url.startsWith("/webhooks/") && req.method === "GET") {
-      const id = req.url.slice("/webhooks/".length);
-      const job = this.deliveries.get(id);
-      if (!job) {
-        res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "Delivery not found" }));
-        return;
-      }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(job));
-      return;
-    }
-
-    if (req.url === "/dlq" && req.method === "GET") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ count: this.dlq.length, items: this.dlq }));
-      return;
-    }
-
-    if (req.url === "/dlq/replay" && req.method === "POST") {
-      const replayed = this.replayDlq();
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ replayed }));
-      return;
-    }
-
-    res.writeHead(404, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: "Not found" }));
-  }
-
-  start() {
-    return new Promise((resolve) => {
-      this.server.listen(this.port, () => resolve(this.server.address()));
-    });
-  }
-
-  stop() {
-    return new Promise((resolve) => {
-      this.server.closeAllConnections?.();
-      this.server.close(() => resolve());
-    });
   }
 }
 

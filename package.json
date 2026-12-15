@@ -1,24 +1,15 @@
 {
   "name": "nano-webhook-relay",
   "version": "1.0.0",
-  "description": "Zero-dependency HMAC-SHA256 webhook delivery relay with exponential backoff retries and dead-letter queue",
-  "main": "src/relay.js",
+  "description": "Zero-dependency outbound webhook relay with HMAC-SHA256 signatures, exponential retry backoff, delivery logs, and dead-letter replay",
+  "main": "src/index.js",
   "bin": {
-    "nano-webhook": "bin/cli.js"
+    "nano-webhook-relay": "bin/cli.js"
   },
   "scripts": {
+    "start": "node bin/cli.js",
     "test": "node --test tests/*.test.js"
   },
-  "keywords": [
-    "webhooks",
-    "hmac",
-    "retry",
-    "dlq",
-    "queue",
-    "zero-dependency"
-  ],
-  "license": "MIT",
-  "engines": {
-    "node": ">=20.0.0"
-  }
+  "keywords": ["webhook", "hmac", "relay", "retry", "event-delivery", "zero-dependency"],
+  "license": "MIT"
 }
